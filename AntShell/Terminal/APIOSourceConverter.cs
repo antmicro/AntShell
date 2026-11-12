@@ -41,56 +41,77 @@ namespace AntShell.Terminal
         #region IPassiveIOSource implementation
 
         // WARNING: this method is not intended to be used in parallel with `Read`
+        // Returns true if `Read` is non-blocking (including EOF); false if `Read` would block
         public bool TryPeek(out int value)
         {
-            if(peekedByte != -1)
+            value = EndOfFile;
+
+            if(readCancelationTokenSource.IsCancellationRequested)
+            {
+                return true;
+            }
+
+            if(PeekedByteReady)
             {
                 value = peekedByte;
                 return true;
             }
-
-            if(buffer.TryTake(out value))
+            try
             {
-                peekedByte = value;
+                var returnImmediately = 0;
+                if(buffer.TryTake(out value, returnImmediately, readCancelationTokenSource.Token))
+                {
+                    peekedByte = value;
+                    if(value == EndOfFile)
+                    {
+                        readCancelationTokenSource.Cancel();
+                    }
+                    return true;
+                }
+            }
+            catch(OperationCanceledException)
+            {
+                value = EndOfFile;
                 return true;
             }
 
-            value = -1;
             return false;
         }
 
         // WARNING: this method is not intended to be used in parallel with `TryPeek`
         public int Read()
         {
-            if(isDone)
+            if(readCancelationTokenSource.IsCancellationRequested)
             {
-                return -1;
+                return EndOfFile;
             }
 
             int result;
-            if(peekedByte != -1)
+            if(PeekedByteReady)
             {
                 result = peekedByte;
-                peekedByte = -1;
+                peekedByte = NoBytePeeked;
+                return result;
             }
-            else
+
+            try
             {
-                try
-                {
-                    result = buffer.Take(readCancelationTokenSource.Token);
-                }
-                catch(OperationCanceledException)
-                {
-                    result = -1;
-                }
-                if(result == -1)
-                {
-                    isDone = true;
-                }
+                result = buffer.Take(readCancelationTokenSource.Token);
+            }
+            catch(OperationCanceledException)
+            {
+                result = EndOfFile;
+            }
+
+            if(result == EndOfFile)
+            {
+                readCancelationTokenSource.Cancel();
             }
 
             return result;
         }
+
+        private bool PeekedByteReady => peekedByte != NoBytePeeked;
 
         public void CancelRead()
         {
@@ -115,7 +136,7 @@ namespace AntShell.Terminal
 
         public APIOSourceConverter(IActiveIOSource source)
         {
-            peekedByte = -1;
+            peekedByte = NoBytePeeked;
             readCancelationTokenSource = new CancellationTokenSource();
             activeSource = source;
             buffer = new BlockingCollection<int>();
@@ -125,9 +146,11 @@ namespace AntShell.Terminal
 
         public IActiveIOSource OriginalSource { get { return activeSource; } }
 
+        private const int NoBytePeeked = -2;
+        private const int EndOfFile = -1;
+
         private int peekedByte;
-        private bool isDone;
-        private CancellationTokenSource readCancelationTokenSource;
+        private readonly CancellationTokenSource readCancelationTokenSource;
 
         private readonly IActiveIOSource activeSource;
         private readonly BlockingCollection<int> buffer;
